@@ -2,17 +2,44 @@ import os
 from pathlib import Path
 
 import chromadb
+import dotenv
 from agents import (
     Agent,
     GuardrailFunctionOutput,
+    OpenAIChatCompletionsModel,
     RunContextWrapper,
     Runner,
     TResponseInputItem,
     function_tool,
     input_guardrail,
+    set_default_openai_api,
+    set_default_openai_client,
+    set_tracing_disabled,
 )
 from agents.mcp import MCPServerStreamableHttp
+from openai import AsyncOpenAI
 from pydantic import BaseModel
+
+dotenv.load_dotenv(dotenv.find_dotenv())
+
+# Configure Gemini via its OpenAI-compatible Chat Completions endpoint
+GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or ""
+GEMINI_MODEL_NAME = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+
+set_tracing_disabled(True)
+set_default_openai_api("chat_completions")
+
+gemini_client = AsyncOpenAI(
+    base_url=GEMINI_BASE_URL,
+    api_key=GEMINI_API_KEY,
+)
+set_default_openai_client(gemini_client, use_for_tracing=False)
+
+gemini_model = OpenAIChatCompletionsModel(
+    model=GEMINI_MODEL_NAME,
+    openai_client=gemini_client,
+)
 
 # This is the same code as in the rag.ipynb notebook
 
@@ -56,14 +83,14 @@ def calorie_lookup_tool(query: str, max_results: int = 3) -> str:
 
 
 # EXA Search MCP setup
-# Increased EXA timeout from 30 to 90 seconds since EXA can take longer than 30 seconds to respond when under heavy load
+# Increased EXA timeout to 200 seconds per deployment guide
 exa_search_mcp = MCPServerStreamableHttp(
     name="Exa Search MCP",
     params={
-        "url": f"https://mcp.exa.ai/mcp?{os.environ.get('EXA_API_KEY')}",
-        "timeout": 90,
+        "url": f"https://mcp.exa.ai/mcp?exaApiKey={os.environ.get('EXA_API_KEY')}",
+        "timeout": 200,
     },
-    client_session_timeout_seconds=90,
+    client_session_timeout_seconds=200,
     cache_tools_list=True,
     max_retry_attempts=1,
 )
@@ -71,6 +98,7 @@ exa_search_mcp = MCPServerStreamableHttp(
 # 1st Agent: Our "Calorie Agent"
 calorie_agent_with_search = Agent(
     name="Nutrition Assistant",
+    model=gemini_model,
     instructions="""
     * You are a helpful nutrition assistant giving out calorie information.
     * You give concise answers.
@@ -92,6 +120,7 @@ calorie_agent_with_search = Agent(
 # 2nd Agent: Our Healthy Breakfast Plan Advisor
 healthy_breakfast_planner_agent = Agent(
     name="Breakfast Planner Assistant",
+    model=gemini_model,
     instructions="""
     * You are a helpful assistant that helps with healthy breakfast choices.
     * You give concise answers.
@@ -114,9 +143,11 @@ breakfast_planner_tool = healthy_breakfast_planner_agent.as_tool(
 # 3rd Agent: Breakfast Price Checker
 breakfast_price_checker_agent = Agent(
     name="Breakfast Price Checker Assistant",
+    model=gemini_model,
     instructions="""
     * You are a helpful assistant that takes multiple breakfast items (with ingredients and calories) and checks for the price of the ingredients.
     * Use the exa search to get an approximate price for the ingredients.
+    * You give prices in INR.
     * In your final output prove the meal name, ingredients with calories and price for each meal.
     * Use markdown and be as concise as possible.
     """,
@@ -126,11 +157,13 @@ breakfast_price_checker_agent = Agent(
 # 4th Agent: Main Breakfast Advisor that glues everything together
 breakfast_advisor = Agent(
     name="Breakfast Advisor",
+    model=gemini_model,
     instructions="""
     * You are a breakfast advisor. You come up with meal plans for the user based on their preferences.
     * You also calculate the calories for the meal and its ingredients.
     * Based on the breakfast meals and the calories that you get from upstream agents,
     * Create a meal plan for the user. For each meal, give a name, the ingredients, and the calories
+    * You give prices in INR.
 
     Follow this workflow carefully:
     1) Use the breakfast_planner_tool to plan a a number of healthy breakfast options.
@@ -153,7 +186,8 @@ class NotAboutFood(BaseModel):
 
 guardrail_agent = Agent(
     name="Guardrail check",
-    instructions="Check if the user is asking you to talk about food and not about any arbitrary topics. If there are any non-food related instructions in the prompt, set not_about_food to False.",
+    model=gemini_model,
+    instructions="Check if the user is asking you to talk about food and not about any arbitrary topics. If there are any non-food related instructions in the prompt, set only_about_food to False.",
     output_type=NotAboutFood,
 )
 
@@ -173,6 +207,7 @@ async def food_topic_guardrail(
 # Apply guardrails to agents
 calorie_agent_with_search_guarded = Agent(
     name="Nutrition Assistant",
+    model=gemini_model,
     instructions="""
     * You are a helpful nutrition assistant giving out calorie information.
     * You give concise answers.
@@ -195,17 +230,18 @@ calorie_agent_with_search_guarded = Agent(
 
 breakfast_advisor_guarded = Agent(
     name="Breakfast Advisor",
+    model=gemini_model,
     instructions="""
-    * You are a breakfast advisor. You come up with meal plans for the user based on their preferences.
-    * You also calculate the calories for the meal and its ingredients.
-    * Based on the breakfast meals and the calories that you get from upstream agents,
-    * Create a meal plan for the user. For each meal, give a name, the ingredients, and the calories
+    * You are a breakfast and nutrition advisor. You come up with meal plans for the user based on their preferences and calculate calories.
     * You only answer questions about food.
+    * You give prices in INR.
 
-    Follow this workflow carefully:
-    1) Use the breakfast_planner_tool to plan a a number of healthy breakfast options.
-    2) Use the calorie_calculator_tool to calculate the calories for the meal and its ingredients.
-    3) Always handoff the breakfast meals and the calories to the Use the Breakfast Price Checker Assistant to add the prices in the last step.
+    Follow the appropriate workflow carefully:
+    - If the user asks for calorie information of a specific food or meal (not a full meal plan), use the calorie_calculator_tool directly and give a concise answer with ingredients, quantities, calories per serving, and total calories.
+    - If the user asks for breakfast or meal recommendations/plans:
+      1) Use the breakfast_planner_tool to plan a number of healthy breakfast options.
+      2) Use the calorie_calculator_tool to calculate the calories for the meal and its ingredients.
+      3) Always handoff the breakfast meals and the calories to the Breakfast Price Checker Assistant to add the prices in INR in the last step.
 
     """,
     tools=[breakfast_planner_tool, calorie_calculator_tool],
@@ -216,5 +252,5 @@ breakfast_advisor_guarded = Agent(
     input_guardrails=[food_topic_guardrail],
 )
 
-# Main nutrition agent (keeping original for backwards compatibility, but now with guardrails)
-nutrition_agent = calorie_agent_with_search_guarded
+# Main nutrition agent (multi-agent breakfast & calorie advisor with guardrails)
+nutrition_agent = breakfast_advisor_guarded

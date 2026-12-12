@@ -1,0 +1,61 @@
+[project]
+# List of environment variables to be provided by each user to use the app.
+user_env = []
+
+# Duration (in seconds) during which the session is saved when the connection is lost
+session_timeout = 3600
+
+# Duration (in seconds) of the expiry of the user session token
+user_session_timeout = 1296000 # 15 days
+
+# Enable third parties caching (e.g., LangChain cache)
+cache = false
+
+# Authorized origins
+allow_origins = ["*"]
+
+[features]
+# Process and display content from files uploaded by the user
+multi_modal = true
+
+# Allows user to use speech to text
+audio = false
+
+# Show the prompt playground
+prompt_playground = true
+
+[UI]
+# Name of the assistant.
+name = "Nutrition Helper"
+
+# Default theme ("light" or "dark")
+default_theme = "light"
+
+# Description of the assistant. This is used for HTML tags.
+description = "Multi-agent nutrition, calorie, and breakfast advisor."
+
+# Chain of Thought (CoT) display mode. Can be "hidden", "tool_call" or "full".
+cot = "full"
+
+# Link to your github repo. This will add a github button in the UI's header.
+# github = ""
+
+# Specify a CSS file that can be used to customize the user interface.
+# The CSS file can be served from the public directory or via an external link.
+# custom_css = "/public/test.css"
+
+# Specify a custom font url.
+# custom_font = "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
+
+# Specify a custom build directory for the frontend.
+# This can be used to customize the frontend UI.
+# custom_build_dir = ""
+
+# Specify a custom meta image url.
+# custom_meta_image_url = "https://chainlit-cloud.s3.eu-west-1.amazonaws.com/logo/chainlit_banner.png"
+
+# Load assistant logo directly from URL.
+logo_file_url = "https://static.thenounproject.com/png/3468363-512.png"
+
+[meta]
+generated_by = "2.8.0"
