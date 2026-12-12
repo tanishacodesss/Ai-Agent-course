@@ -1,8 +1,11 @@
+import json
 import os
+from collections import OrderedDict
 from pathlib import Path
 
 import chromadb
 import dotenv
+import httpx
 from agents import (
     Agent,
     GuardrailFunctionOutput,
@@ -22,6 +25,140 @@ from pydantic import BaseModel
 
 dotenv.load_dotenv(dotenv.find_dotenv())
 
+
+class _ThoughtSignatureStream(httpx.AsyncByteStream):
+    """Stream wrapper that captures Gemini thought_signature from SSE chunks."""
+
+    def __init__(self, inner: httpx.AsyncByteStream, on_chunk) -> None:
+        self._inner = inner
+        self._on_chunk = on_chunk
+        self._buffer = b""
+
+    async def __aiter__(self):
+        async for chunk in self._inner:
+            self._buffer += chunk
+            while b"\n" in self._buffer:
+                line, self._buffer = self._buffer.split(b"\n", 1)
+                self._on_chunk(line)
+            yield chunk
+        if self._buffer:
+            self._on_chunk(self._buffer)
+            self._buffer = b""
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+
+class _GeminiThoughtSignatureTransport(httpx.AsyncBaseTransport):
+    """Preserve Gemini thought_signature across OpenAI-compatible tool call turns."""
+
+    _FALLBACK_EXTRA = {"google": {"thought_signature": "skip_thought_signature_validator"}}
+
+    def __init__(self, max_entries: int = 512) -> None:
+        self._inner = httpx.AsyncHTTPTransport()
+        self._signatures: OrderedDict[str, dict] = OrderedDict()
+        self._max_entries = max_entries
+
+    def _store_signature(self, tool_call: dict) -> None:
+        tc_id = tool_call.get("id")
+        extra = tool_call.get("extra_content")
+        if tc_id and isinstance(extra, dict):
+            self._signatures[tc_id] = extra
+            self._signatures.move_to_end(tc_id)
+            while len(self._signatures) > self._max_entries:
+                self._signatures.popitem(last=False)
+
+    def _extract_from_payload(self, payload: dict) -> None:
+        for choice in payload.get("choices") or []:
+            for container_key in ("message", "delta"):
+                container = choice.get(container_key)
+                if isinstance(container, dict):
+                    for tc in container.get("tool_calls") or []:
+                        if isinstance(tc, dict):
+                            self._store_signature(tc)
+
+    def _on_sse_line(self, line: bytes) -> None:
+        text = line.decode("utf-8", errors="ignore").strip()
+        if not text.startswith("data:"):
+            return
+        data_str = text[5:].strip()
+        if not data_str or data_str == "[DONE]":
+            return
+        try:
+            self._extract_from_payload(json.loads(data_str))
+        except Exception:
+            pass
+
+    def _inject_signatures(self, body: bytes) -> bytes | None:
+        try:
+            payload = json.loads(body)
+        except Exception:
+            return None
+        messages = payload.get("messages")
+        if not isinstance(messages, list):
+            return None
+        modified = False
+        for msg in messages:
+            if not isinstance(msg, dict) or msg.get("role") != "assistant":
+                continue
+            tool_calls = msg.get("tool_calls")
+            if not isinstance(tool_calls, list):
+                continue
+            for tc in tool_calls:
+                if isinstance(tc, dict) and "extra_content" not in tc:
+                    tc_id = tc.get("id")
+                    tc["extra_content"] = self._signatures.get(tc_id, self._FALLBACK_EXTRA)
+                    modified = True
+        if not modified:
+            return None
+        return json.dumps(payload).encode("utf-8")
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/chat/completions"):
+            body = await request.aread()
+            updated = self._inject_signatures(body)
+            if updated is not None:
+                headers = {
+                    k: v for k, v in request.headers.items() if k.lower() != "content-length"
+                }
+                request = httpx.Request(
+                    method=request.method,
+                    url=request.url,
+                    headers=headers,
+                    content=updated,
+                    extensions=request.extensions,
+                )
+
+        response = await self._inner.handle_async_request(request)
+        content_type = response.headers.get("content-type", "")
+
+        if "text/event-stream" in content_type:
+            return httpx.Response(
+                status_code=response.status_code,
+                headers=response.headers,
+                stream=_ThoughtSignatureStream(response.stream, self._on_sse_line),
+                extensions=response.extensions,
+            )
+
+        if "application/json" in content_type:
+            raw = await response.aread()
+            try:
+                self._extract_from_payload(json.loads(raw))
+            except Exception:
+                pass
+            return httpx.Response(
+                status_code=response.status_code,
+                headers=response.headers,
+                content=raw,
+                extensions=response.extensions,
+            )
+
+        return response
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+
 # Configure Gemini via its OpenAI-compatible Chat Completions endpoint
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or ""
@@ -33,6 +170,7 @@ set_default_openai_api("chat_completions")
 gemini_client = AsyncOpenAI(
     base_url=GEMINI_BASE_URL,
     api_key=GEMINI_API_KEY,
+    http_client=httpx.AsyncClient(transport=_GeminiThoughtSignatureTransport()),
 )
 set_default_openai_client(gemini_client, use_for_tracing=False)
 

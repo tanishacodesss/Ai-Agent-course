@@ -65,6 +65,11 @@ async def on_message(message: cl.Message):
         await cl.Message(
             content="I am focused exclusively on food, nutrition, and breakfast advice, so I cannot assist with non-food topics."
         ).send()
+    except Exception as exc:
+        print(f"Error handling message: {exc}")
+        await cl.Message(
+            content="Sorry, I ran into an issue processing your request. Please try again."
+        ).send()
 
 
 @cl.password_auth_callback
